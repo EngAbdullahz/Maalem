@@ -128,18 +128,17 @@ function MapLegend() {
   return null;
 }
 
-// ================== Demo route (replace with real polyline for perfect road-following) ==================
-
-// مسار الطوارئ (ما زال [lon, lat] داخلياً)
-// يمكنك تعديل هذه النقاط لاحقاً لتطابق مسار فعلي من Google Maps (King Fahd ➜ KFSH)
+// ================== Demo route ==================
+// مسار الطوارئ (داخلياً [lon, lat])
 const EMERGENCY_ROUTE = [
- [46.642630, 24.676833],
- [46.645655, 24.676592],
- [46.649815, 24.675021],
- [46.654502, 24.675153],
- [46.664392,24.675177], 
- [46.674636, 24.675027],
+  [46.642630, 24.676833],
+  [46.645655, 24.676592],
+  [46.649815, 24.675021],
+  [46.654502, 24.675153],
+  [46.664392, 24.675177],
+  [46.674636, 24.675027],
 ];
+
 const MAALIM_SENSORS_DEF = [
   { id: 's1', type: 'مرور', t: 0.12 },
   { id: 's2', type: 'مرور', t: 0.22 },
@@ -160,6 +159,7 @@ const REAL_DATA = {
 };
 
 const SIMULATION_SPEED = 60;
+const DAYS_PER_YEAR = 365;
 
 // ✅ Ambulance icon as DivIcon
 function makeAmbulanceDivIcon(color) {
@@ -300,6 +300,9 @@ export default function RiyadhEmergencyComparisonSimulation() {
   const [isRunning, setIsRunning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
 
+  // ✅ قابل للتعديل من الواجهة
+  const [incidentsPerDay, setIncidentsPerDay] = useState(50);
+
   const sensors = useMemo(
     () => MAALIM_SENSORS_DEF.map((s) => ({ ...s, position: positionAt(EMERGENCY_ROUTE, s.t) })),
     [],
@@ -332,8 +335,9 @@ export default function RiyadhEmergencyComparisonSimulation() {
     completed: false,
   }));
 
+  // ✅ نتائج عربية كاملة
   const [showResults, setShowResults] = useState(false);
-  const [comparisonStats, setComparisonStats] = useState(null);
+  const [results, setResults] = useState(null);
 
   const animationRef = useRef(null);
   const lastUpdateRef = useRef(null);
@@ -360,20 +364,51 @@ export default function RiyadhEmergencyComparisonSimulation() {
     });
 
     setShowResults(false);
-    setComparisonStats(null);
+    setResults(null);
     lastUpdateRef.current = null;
     withoutDoneRef.current = false;
     withDoneRef.current = false;
   }, []);
 
-  const calculateFinalStats = useCallback(() => {
-    const withoutTime = REAL_DATA.WITHOUT_MAALIM.totalTimeMin;
-    const withTime = REAL_DATA.WITH_MAALIM.totalTimeMin;
-    const saved = withoutTime - withTime;
-    const pct = withoutTime > 0 ? ((saved / withoutTime) * 100).toFixed(1) : '0';
-    setComparisonStats({ diff: { savedMin: saved.toFixed(1), pct } });
+  const buildImpactText = (savedMin) => {
+    // صياغة عرض تقديرية (بدون ادعاء طبي مباشر)
+    if (savedMin >= 10) return 'أثر كبير — تقليل التأخر قد يرفع فرص النجاة في الحالات الحرجة.';
+    if (savedMin >= 5) return 'أثر مهم — الاستجابة الأسرع تساعد في تقليل المضاعفات وتدهور الحالة.';
+    if (savedMin > 0) return 'أثر إيجابي — وصول أسرع وتحسين إدارة الحركة حول مركبات الطوارئ.';
+    return 'لا يوجد فرق ملحوظ في هذا السيناريو.';
+  };
+
+  const computeFinalResults = useCallback(() => {
+    // نستخدم “القيم النهائية” من النموذج (REAL_DATA) لعرض ثابت وواضح
+    // ويمكن لاحقاً تحويلها لاستخدام withMaalim.realTimeMinutes / withoutMaalim.realTimeMinutes
+    const withoutMin = REAL_DATA.WITHOUT_MAALIM.totalTimeMin;
+    const withMin = REAL_DATA.WITH_MAALIM.totalTimeMin;
+
+    const savedMin = Math.max(0, withoutMin - withMin);
+    const improvementPct = withoutMin > 0 ? (savedMin / withoutMin) * 100 : 0;
+
+    const savedMinutesYearly = savedMin * incidentsPerDay * DAYS_PER_YEAR;
+    const savedHoursYearly = savedMinutesYearly / 60;
+
+    const impactText = buildImpactText(savedMin);
+
+    // تأخير الازدحام من المحاكاة (بالدقائق) — من حالة “بدون معالم”
+    const jamDelayMin = (withoutMaalim.jamDelaySeconds || 0) / 60;
+
+    setResults({
+      withoutMin,
+      withMin,
+      savedMin,
+      improvementPct,
+      incidentsPerDay,
+      savedHoursYearly,
+      impactText,
+      jamDelayMin,
+      note: 'الأرقام تقديرية مبنية على نموذج المحاكاة وقابلة للمعايرة ببيانات ميدانية.',
+    });
+
     setShowResults(true);
-  }, []);
+  }, [incidentsPerDay, withoutMaalim.jamDelaySeconds]);
 
   const startSimulation = (mode) => {
     resetSimulation();
@@ -496,7 +531,8 @@ export default function RiyadhEmergencyComparisonSimulation() {
       if (simulationMode === 'comparison') {
         if (withoutDoneRef.current && withDoneRef.current) {
           setIsRunning(false);
-          calculateFinalStats();
+          // ✅ هنا نحسب لوحة النتائج العربية
+          setTimeout(() => computeFinalResults(), 0);
           return;
         }
       } else if (simulationMode === 'without-maalim' && withoutDoneRef.current) {
@@ -512,7 +548,7 @@ export default function RiyadhEmergencyComparisonSimulation() {
 
     animationRef.current = requestAnimationFrame(animate);
     return () => animationRef.current && cancelAnimationFrame(animationRef.current);
-  }, [isRunning, isPaused, simulationMode, jams, sensors, calculateFinalStats]);
+  }, [isRunning, isPaused, simulationMode, jams, sensors, computeFinalResults]);
 
   const formatTime = (minutes) => {
     const mins = Math.floor(minutes);
@@ -556,52 +592,104 @@ export default function RiyadhEmergencyComparisonSimulation() {
           justify-content:center;
         }
         .ambulance-emoji{ font-size: 18px; line-height: 1; }
+
+        .results-card{
+          background: linear-gradient(135deg, rgba(0,255,136,0.12), rgba(0,204,255,0.10));
+          border: 1px solid rgba(0,255,136,0.35);
+          border-radius: 14px;
+          padding: 14px;
+        }
+        .results-grid{
+          margin-top: 12px;
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 10px;
+        }
+        .results-tile{
+          background: rgba(255,255,255,0.06);
+          border: 1px solid rgba(255,255,255,0.08);
+          border-radius: 12px;
+          padding: 10px;
+        }
+        .muted{ color:#aaa; font-size: 11px; }
+        .big{ font-size: 22px; font-weight: 900; margin-top: 4px; }
+        .impact{
+          margin-top: 10px;
+          background: rgba(0,0,0,0.25);
+          border: 1px solid rgba(255,255,255,0.10);
+          border-radius: 12px;
+          padding: 12px;
+        }
+        input[type="number"]{
+          width: 100px;
+          padding: 6px 8px;
+          border-radius: 10px;
+          border: 1px solid rgba(255,255,255,0.12);
+          background: rgba(0,0,0,0.25);
+          color: #fff;
+          outline: none;
+        }
       `}</style>
 
       <header style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <div>
-          <h2 style={{ margin: 0 }}>معالم </h2>
+          <h2 style={{ margin: 0 }}>معالم</h2>
           <div style={{ fontSize: 12, color: '#aaa', marginTop: 4 }}>
-              
+            محاكاة ممر طوارئ ذكي باستخدام إنترنت الأشياء (حساسات + إدارة ازدحام)
           </div>
         </div>
 
-        {simulationMode && (
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              onClick={() => setIsPaused((p) => !p)}
-              style={{
-                padding: '8px 14px',
-                borderRadius: 10,
-                border: '1px solid #333',
-                background: isPaused ? '#0b3' : '#12141b',
-                color: '#fff',
-                cursor: 'pointer',
-              }}
-            >
-              {isPaused ? '▶ استئناف' : '⏸ إيقاف'}
-            </button>
-
-            <button
-              onClick={() => {
-                setIsRunning(false);
-                setIsPaused(false);
-                resetSimulation();
-                setSimulationMode(null);
-              }}
-              style={{
-                padding: '8px 14px',
-                borderRadius: 10,
-                border: '1px solid #552',
-                background: '#221',
-                color: '#ffcc88',
-                cursor: 'pointer',
-              }}
-            >
-              ✕ إلغاء
-            </button>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div style={{ fontSize: 12, color: '#aaa' }}>
+            بلاغات/يوم:
+            <span style={{ marginRight: 8 }} />
+            <input
+              type="number"
+              min={1}
+              value={incidentsPerDay}
+              onChange={(e) => setIncidentsPerDay(Math.max(1, Number(e.target.value) || 1))}
+              disabled={isRunning}
+              title="يمكنك تعديل الافتراض السنوي قبل التشغيل"
+            />
           </div>
-        )}
+
+          {simulationMode && (
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                onClick={() => setIsPaused((p) => !p)}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: 10,
+                  border: '1px solid #333',
+                  background: isPaused ? '#0b3' : '#12141b',
+                  color: '#fff',
+                  cursor: 'pointer',
+                }}
+              >
+                {isPaused ? '▶ استئناف' : '⏸ إيقاف'}
+              </button>
+
+              <button
+                onClick={() => {
+                  setIsRunning(false);
+                  setIsPaused(false);
+                  resetSimulation();
+                  setSimulationMode(null);
+                }}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: 10,
+                  border: '1px solid #552',
+                  background: '#221',
+                  color: '#ffcc88',
+                  cursor: 'pointer',
+                }}
+              >
+                ✕ إلغاء
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       {!simulationMode && (
@@ -675,10 +763,66 @@ export default function RiyadhEmergencyComparisonSimulation() {
             </div>
           </div>
 
-          {showResults && comparisonStats && (
-            <div style={{ gridColumn: '1 / -1', marginTop: 6, background: '#0b1014', border: '1px solid #0f8', borderRadius: 14, padding: 12 }}>
-              <div style={{ fontSize: 14 }}>
-                📊 وفر زمنياً: <b>{comparisonStats.diff.savedMin}</b> دقيقة ({comparisonStats.diff.pct}%)
+          {/* ✅ لوحة النتائج الجديدة */}
+          {showResults && results && (
+            <div className="results-card" style={{ gridColumn: '1 / -1', marginTop: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 900, color: '#b2ffdd' }}>📊 نتائج المحاكاة</div>
+                  <div className="muted" style={{ marginTop: 4 }}>{results.note}</div>
+                </div>
+
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: '#ddd',
+                    background: 'rgba(0,0,0,0.25)',
+                    border: '1px solid rgba(255,255,255,0.10)',
+                    padding: '8px 10px',
+                    borderRadius: 12,
+                  }}
+                >
+                  افتراض: <b>{results.incidentsPerDay}</b> بلاغ/يوم
+                </div>
+              </div>
+
+              <div className="results-grid">
+                <div className="results-tile">
+                  <div className="muted">الوقت بدون “معالم”</div>
+                  <div className="big" style={{ color: '#ff99aa' }}>{results.withoutMin} دقيقة</div>
+                </div>
+
+                <div className="results-tile">
+                  <div className="muted">الوقت مع “معالم”</div>
+                  <div className="big" style={{ color: '#b2ffdd' }}>{results.withMin} دقيقة</div>
+                </div>
+
+                <div className="results-tile">
+                  <div className="muted">الوقت الموفر</div>
+                  <div className="big" style={{ color: '#00ff88' }}>{results.savedMin.toFixed(1)} دقيقة</div>
+                  <div className="muted" style={{ color: '#9bead0' }}>تحسن {results.improvementPct.toFixed(1)}٪</div>
+                </div>
+
+                <div className="results-tile">
+                  <div className="muted">ساعات موفرة سنوياً</div>
+                  <div className="big" style={{ color: '#00ccff' }}>
+                    {Math.round(results.savedHoursYearly).toLocaleString('ar-SA')} ساعة
+                  </div>
+                </div>
+              </div>
+
+              <div className="impact">
+                <div className="muted">تأثير الازدحام (في سيناريو بدون معالم)</div>
+                <div style={{ marginTop: 4, fontSize: 13, fontWeight: 700, color: '#ffcc88' }}>
+                  ⏱️ تأخير الازدحام داخل المحاكاة: {results.jamDelayMin.toFixed(1)} دقيقة
+                </div>
+
+                <div style={{ marginTop: 10 }}>
+                  <div className="muted">الأثر على الأرواح (تقديري)</div>
+                  <div style={{ marginTop: 4, fontSize: 14, fontWeight: 900, color: '#ffaa00' }}>
+                    🏥 {results.impactText}
+                  </div>
+                </div>
               </div>
             </div>
           )}
