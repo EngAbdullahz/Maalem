@@ -1,44 +1,134 @@
-import React, {
-  useState,
-  useEffect,
-  useRef,
-  useCallback,
-} from 'react';
-
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   MapContainer,
   TileLayer,
   Polyline,
   CircleMarker,
   Tooltip,
+  Marker,
+  useMap,
 } from 'react-leaflet';
-
+import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
-// ================== البيانات الأساسية ==================
-
-// إشارات المرور (ما زالت [lon, lat] داخلياً)
-const TRAFFIC_LIGHTS = [
-  { id: 2, name: 'الملك فهد / التحلية', position:[46.680507,24.695125]},
-  { id: 3, name: 'الملك فهد / الملك عبدالله', position: [46.6889, 24.7234] },
-  { id: 4, name: 'العليا / طريق مكة', position: [ 46.692029, 24.680142] },
-  { id: 5, name: 'الملك عبدالعزيز / المطار', position: [46.7234, 24.7456] },
-  { id: 6, name: 'الدائري الشمالي / الملك فهد', position: [46.6734, 24.7567] },
-  { id: 7, name: 'الدائري الشرقي / خريص', position: [46.7823, 24.7123] },
-  { id: 8, name: 'الإمام سعود / العليا', position: [46.6945, 24.7312] },
-];
-
-// أجهزة معالم
-const MAALIM_SENSORS = [
-
-  { id: 's3', type: 'مسار', position: [46.649815, 24.675021] },
-
-  { id: 's5', type: 'مرور', position: [46.664392,24.675177], },
-
-];
-
-// 🔁 Helper: تحويل من [lon, lat] إلى [lat, lon] لـ Leaflet
+// ================== Helpers ==================
 const lonLatToLatLng = ([lon, lat]) => [lat, lon];
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+function positionAt(route, t) {
+  const progress = clamp01(t);
+  const totalSegments = route.length - 1;
+  if (totalSegments <= 0) return route[0];
+
+  const segProgress = progress * totalSegments;
+  const segIndex = Math.min(Math.floor(segProgress), totalSegments - 1);
+  const frac = segProgress - segIndex;
+
+  const a = route[segIndex];
+  const b = route[segIndex + 1];
+
+  return [
+    a[0] + (b[0] - a[0]) * frac,
+    a[1] + (b[1] - a[1]) * frac,
+  ];
+}
+
+function splitRoute(route, t) {
+  const progress = clamp01(t);
+  const n = route.length - 1;
+  if (n <= 0) return { traveled: route, remaining: route, current: route[0] };
+
+  if (progress <= 0) return { traveled: [route[0]], remaining: route, current: route[0] };
+  if (progress >= 1) {
+    return {
+      traveled: route,
+      remaining: [route[route.length - 1]],
+      current: route[route.length - 1],
+    };
+  }
+
+  const segProgress = progress * n;
+  const idx = Math.min(Math.floor(segProgress), n - 1);
+  const frac = segProgress - idx;
+
+  const a = route[idx];
+  const b = route[idx + 1];
+  const cur = [
+    a[0] + (b[0] - a[0]) * frac,
+    a[1] + (b[1] - a[1]) * frac,
+  ];
+
+  const traveled = [...route.slice(0, idx + 1), cur];
+  const remaining = [cur, ...route.slice(idx + 1)];
+  return { traveled, remaining, current: cur };
+}
+
+function dist(p1, p2) {
+  return Math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2);
+}
+
+// Fit map to route
+function FitBounds({ points }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!points || points.length < 2) return;
+    map.fitBounds(points, { padding: [18, 18] });
+  }, [map, points]);
+  return null;
+}
+
+// ✅ Legend control (SMALL + TOP LEFT)
+function MapLegend() {
+  const map = useMap();
+
+  useEffect(() => {
+    const control = L.control({ position: 'topleft' });
+
+    control.onAdd = () => {
+      const div = L.DomUtil.create('div', 'leaflet-control legend-box');
+
+      div.innerHTML = `
+        <div class="legend-title">دليل</div>
+
+        <div class="legend-row">
+          <span class="legend-line" style="background:#ff3333;"></span>
+          <span>المتبقي</span>
+        </div>
+
+        <div class="legend-row">
+          <span class="legend-line" style="background:#00ff88;"></span>
+          <span>المقطوع</span>
+        </div>
+
+        <div class="legend-row">
+          <span class="legend-dot" style="background:#ff9900; border-color:#ff9900;"></span>
+          <span>ازدحام</span>
+        </div>
+
+        <div class="legend-row">
+          <span class="legend-dot" style="background:#00ccff; border-color:#00ccff;"></span>
+          <span>معالم</span>
+        </div>
+
+        <div class="legend-row">
+          <span class="legend-dot" style="background:#111; border-color:#fff;"></span>
+          <span>🚑 طوارئ</span>
+        </div>
+      `;
+
+      L.DomEvent.disableClickPropagation(div);
+      L.DomEvent.disableScrollPropagation(div);
+      return div;
+    };
+
+    control.addTo(map);
+    return () => control.remove();
+  }, [map]);
+
+  return null;
+}
+
+// ================== Demo route (replace with real polyline for perfect road-following) ==================
 
 // مسار الطوارئ (ما زال [lon, lat] داخلياً)
 // يمكنك تعديل هذه النقاط لاحقاً لتطابق مسار فعلي من Google Maps (King Fahd ➜ KFSH)
@@ -50,60 +140,64 @@ const EMERGENCY_ROUTE = [
  [46.664392,24.675177], 
  [46.674636, 24.675027],
 ];
+const MAALIM_SENSORS_DEF = [
+  { id: 's1', type: 'مرور', t: 0.12 },
+  { id: 's2', type: 'مرور', t: 0.22 },
+  { id: 's3', type: 'مسار', t: 0.34 },
+  { id: 's4', type: 'مسار', t: 0.46 },
+  { id: 's5', type: 'مرور', t: 0.62 },
+  { id: 's6', type: 'مسار', t: 0.78 },
+];
 
-// المستشفى (إحداثيات تقريبية، [lon, lat])
-const HOSPITAL = {
-  name: 'مستشفى الملك فيصل التخصصي ومركز الأبحاث',
-  // lat, lon ≈ (24.66968, 46.678833) → نخزن [lon, lat]
-  position: [46.674906, 24.674524],
-};
+const TRAFFIC_JAMS_DEF = [
+  { id: 'j1', name: 'ازدحام متوسط', tStart: 0.26, tEnd: 0.33, severity: 0.45 },
+  { id: 'j2', name: 'ازدحام شديد', tStart: 0.52, tEnd: 0.62, severity: 0.75 },
+];
 
-// ======= البيانات الحقيقية من الدراسات (كما هي) =======
 const REAL_DATA = {
-  ROUTE_DISTANCE_KM: 12.5,
-
-  WITHOUT_MAALIM: {
-    avgResponseTime: 13,
-    avgSpeedKmh: 55,
-    avgTravelTime: 14,
-    totalTimeMin: 27,
-    redLightWaitAvg: 45,
-    expectedStops: 4,
-    trafficDelayMin: 5,
-  },
-
-  WITH_MAALIM: {
-    avgResponseTime: 8,
-    avgSpeedKmh: 80,
-    avgTravelTime: 7,
-    totalTimeMin: 15,
-    redLightWaitAvg: 0,
-    expectedStops: 0,
-  },
-
-  INTERNATIONAL_STANDARD: 8,
-  AUSTRALIA_AVG: 8,
-  JAPAN_AVG: 5,
+  WITHOUT_MAALIM: { avgSpeedKmh: 55, totalTimeMin: 27 },
+  WITH_MAALIM: { avgSpeedKmh: 80, totalTimeMin: 15 },
 };
 
-// سرعة المحاكاة: 1 ثانية حقيقية = 1 دقيقة حقيقية (في المنطق)
 const SIMULATION_SPEED = 60;
 
-// ================== مكون الخريطة (Leaflet) ==================
+// ✅ Ambulance icon as DivIcon
+function makeAmbulanceDivIcon(color) {
+  return L.divIcon({
+    className: 'ambulance-divicon',
+    html: `
+      <div class="ambulance-badge" style="border-color:${color}; box-shadow: 0 0 18px ${color}55;">
+        <span class="ambulance-emoji">🚑</span>
+      </div>
+    `,
+    iconSize: [34, 34],
+    iconAnchor: [17, 17],
+  });
+}
 
-const MiniMapLeaflet = ({ data, isMaalim }) => {
-  const routeLatLng = EMERGENCY_ROUTE.map(lonLatToLatLng);
-  const hospitalLatLng = lonLatToLatLng(HOSPITAL.position);
-  const startLatLng = routeLatLng[0];
+// ================== Leaflet map ==================
+function MiniMapLeaflet({ data, isMaalim, sensors, jams }) {
+  const routeLatLng = useMemo(() => EMERGENCY_ROUTE.map(lonLatToLatLng), []);
+  const { traveled, remaining, current } = useMemo(
+    () => splitRoute(EMERGENCY_ROUTE, data.progress),
+    [data.progress],
+  );
 
-  const ambulanceLatLng =
-    data.position && data.progress > 0
-      ? lonLatToLatLng(data.position)
-      : null;
+  const traveledLatLng = useMemo(() => traveled.map(lonLatToLatLng), [traveled]);
+  const remainingLatLng = useMemo(() => remaining.map(lonLatToLatLng), [remaining]);
+  const currentLatLng = current ? lonLatToLatLng(current) : null;
+
+  const showGreen = data.progress > 0.002;
+  const showRed = data.progress < 0.999;
+
+  const ambulanceIcon = useMemo(
+    () => makeAmbulanceDivIcon(isMaalim ? '#00ff88' : '#ff4444'),
+    [isMaalim],
+  );
 
   return (
     <MapContainer
-      center={startLatLng}
+      center={routeLatLng[0]}
       zoom={13}
       style={{ width: '100%', height: '100%', borderRadius: 12 }}
       scrollWheelZoom={false}
@@ -112,63 +206,53 @@ const MiniMapLeaflet = ({ data, isMaalim }) => {
       zoomControl={false}
       attributionControl={false}
     >
-      <TileLayer
-        // يمكنك تبديل التايل لاحقاً لو تحب
-        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-      />
+      <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+      <FitBounds points={routeLatLng} />
+      <MapLegend />
 
-      {/* مسار كامل */}
-      <Polyline
-        positions={routeLatLng}
-        pathOptions={{
-          color: isMaalim ? '#00ff88' : '#ff4444',
-          weight: 6,
-          dashArray: isMaalim ? null : '10 6',
-        }}
-      />
+      {/* Remaining route (RED) */}
+      {showRed && (
+        <Polyline positions={remainingLatLng} pathOptions={{ color: '#ff3333', weight: 7, opacity: 0.9 }} />
+      )}
 
-      {/* إشارات المرور */}
-      {data.trafficLights &&
-        data.trafficLights.map((light) => {
-          const [lon, lat] = light.position;
-          const pos = lonLatToLatLng([lon, lat]);
-          const isGreen = light.status === 'green';
-          const isWaiting = light.status === 'red-waiting';
+      {/* Traveled route (GREEN) */}
+      {showGreen && (
+        <Polyline positions={traveledLatLng} pathOptions={{ color: '#00ff88', weight: 8, opacity: 0.95 }} />
+      )}
 
-          const color = isGreen
-            ? '#00ff88'
-            : isWaiting
-            ? '#ff9900'
-            : '#ff3333';
+      {/* Traffic Jams ON the route */}
+      {jams.map((jam) => {
+        const pos = lonLatToLatLng(jam.position);
+        const cleared = data.progress >= jam.tEnd;
+        const color = cleared ? '#00ff88' : '#ff9900';
 
-          return (
-            <CircleMarker
-              key={`tl-${light.id}`}
-              center={pos}
-              radius={8}
-              pathOptions={{ color, weight: 3, fillColor: color, fillOpacity: 0.8 }}
-            >
-              <Tooltip direction="top" offset={[0, -8]}>
-                {light.name} –{' '}
-                {isGreen
-                  ? 'أخضر'
-                  : isWaiting
-                  ? 'انتظار مركبة الطوارئ'
-                  : 'أحمر'}
-              </Tooltip>
-            </CircleMarker>
-          );
-        })}
+        return (
+          <CircleMarker
+            key={`jam-${jam.id}`}
+            center={pos}
+            radius={10}
+            pathOptions={{
+              color,
+              weight: 3,
+              fillColor: color,
+              fillOpacity: cleared ? 0.55 : 0.85,
+            }}
+          >
+            <Tooltip direction="top" offset={[0, -10]}>
+              🚧 {jam.name} — {cleared ? 'تم تجاوزه' : 'نشط'}
+            </Tooltip>
+          </CircleMarker>
+        );
+      })}
 
-      {/* أجهزة معالم */}
-      {MAALIM_SENSORS.map((sensor) => {
+      {/* Sensors ON the route */}
+      {sensors.map((sensor) => {
         const pos = lonLatToLatLng(sensor.position);
-        const isActive =
-          data.activeSensors && data.activeSensors.includes(sensor.id);
+        const isActive = data.activeSensors?.includes(sensor.id);
 
         return (
           <React.Fragment key={`sensor-${sensor.id}`}>
-            {isActive && (
+            {isMaalim && isActive && (
               <CircleMarker
                 center={pos}
                 radius={16}
@@ -176,7 +260,7 @@ const MiniMapLeaflet = ({ data, isMaalim }) => {
                   color: '#00ccff',
                   weight: 2,
                   fillColor: '#00ccff',
-                  fillOpacity: 0.1,
+                  fillOpacity: 0.12,
                 }}
               />
             )}
@@ -184,342 +268,170 @@ const MiniMapLeaflet = ({ data, isMaalim }) => {
               center={pos}
               radius={6}
               pathOptions={{
-                color: isActive ? '#00ccff' : '#888',
+                color: isMaalim && isActive ? '#00ccff' : '#888',
                 weight: 3,
-                fillColor: isActive ? '#00ccff' : '#888',
+                fillColor: isMaalim && isActive ? '#00ccff' : '#888',
                 fillOpacity: 0.9,
               }}
             >
               <Tooltip direction="top" offset={[0, -8]}>
-                جهاز معالم ({sensor.type}) – {sensor.id}{' '}
-                {isActive ? '– نشط' : ''}
+                📡 {sensor.id} ({sensor.type}) {isMaalim && isActive ? '— نشط' : ''}
               </Tooltip>
             </CircleMarker>
           </React.Fragment>
         );
       })}
 
-      {/* المستشفى */}
-      <CircleMarker
-        center={hospitalLatLng}
-        radius={12}
-        pathOptions={{
-          color: '#ff2d6f',
-          weight: 4,
-          fillColor: '#ff2d6f',
-          fillOpacity: 0.9,
-        }}
-      >
-        <Tooltip direction="top" offset={[0, -10]}>
-          🏥 {HOSPITAL.name}
-        </Tooltip>
-      </CircleMarker>
-
-      {/* مركبة الطوارئ */}
-      {ambulanceLatLng && !data.completed && (
-        <CircleMarker
-          center={ambulanceLatLng}
-          radius={10}
-          pathOptions={{
-            color: isMaalim ? '#00ff88' : '#ff4444',
-            weight: 3,
-            fillColor: isMaalim ? '#00ff88' : '#ff4444',
-            fillOpacity: 0.9,
-          }}
-        >
-          <Tooltip direction="top" offset={[0, -10]}>
+      {/* Ambulance marker */}
+      {currentLatLng && !data.completed && (
+        <Marker position={currentLatLng} icon={ambulanceIcon}>
+          <Tooltip direction="top" offset={[0, -14]}>
             🚑 مركبة الطوارئ
           </Tooltip>
-        </CircleMarker>
-      )}
-
-      {/* علامة الوصول */}
-      {data.completed && (
-        <CircleMarker
-          center={hospitalLatLng}
-          radius={16}
-          pathOptions={{
-            color: isMaalim ? '#00ff88' : '#ffaa00',
-            weight: 4,
-            fillColor: isMaalim ? '#00ff88' : '#ffaa00',
-            fillOpacity: 0.8,
-          }}
-        >
-          <Tooltip direction="top" offset={[0, -10]}>
-            ✓ وصلت المركبة إلى المستشفى
-          </Tooltip>
-        </CircleMarker>
+        </Marker>
       )}
     </MapContainer>
   );
-};
+}
 
-// ================== مكون المحاكاة الرئيسي ==================
-
+// ================== Main component ==================
 export default function RiyadhEmergencyComparisonSimulation() {
   const [simulationMode, setSimulationMode] = useState(null); // 'without-maalim' | 'with-maalim' | 'comparison'
   const [isRunning, setIsRunning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
 
-  // حالة بدون معالم
-  const [withoutMaalim, setWithoutMaalim] = useState({
+  const sensors = useMemo(
+    () => MAALIM_SENSORS_DEF.map((s) => ({ ...s, position: positionAt(EMERGENCY_ROUTE, s.t) })),
+    [],
+  );
+
+  const jams = useMemo(
+    () =>
+      TRAFFIC_JAMS_DEF.map((j) => ({
+        ...j,
+        position: positionAt(EMERGENCY_ROUTE, (j.tStart + j.tEnd) / 2),
+      })),
+    [],
+  );
+
+  const [withoutMaalim, setWithoutMaalim] = useState(() => ({
     progress: 0,
-    position: EMERGENCY_ROUTE[0],
-    trafficLights: TRAFFIC_LIGHTS.map((l) => ({
-      ...l,
-      status: 'red',
-      waitTime: 0,
-    })),
     currentSpeed: 0,
     realTimeMinutes: 0,
     simulationSeconds: 0,
-    redLightStops: 0,
-    totalWaitTime: 0,
-    stuckInTraffic: false,
+    jamDelaySeconds: 0,
     completed: false,
-  });
+  }));
 
-  // حالة مع معالم
-  const [withMaalim, setWithMaalim] = useState({
+  const [withMaalim, setWithMaalim] = useState(() => ({
     progress: 0,
-    position: EMERGENCY_ROUTE[0],
-    trafficLights: TRAFFIC_LIGHTS.map((l) => ({ ...l, status: 'red' })),
     activeSensors: [],
-    corridorSegments: [],
     currentSpeed: 0,
     realTimeMinutes: 0,
     simulationSeconds: 0,
-    signalsControlled: 0,
     completed: false,
-  });
+  }));
 
-  const [comparisonStats, setComparisonStats] = useState(null);
   const [showResults, setShowResults] = useState(false);
+  const [comparisonStats, setComparisonStats] = useState(null);
 
   const animationRef = useRef(null);
   const lastUpdateRef = useRef(null);
-  const withoutMaalimCompletedRef = useRef(false);
-  const withMaalimCompletedRef = useRef(false);
-
-  // مسافة تقريبية (إحداثيات مسطحة)
-  const getDistance = (p1, p2) => {
-    return Math.sqrt(
-      Math.pow(p1[0] - p2[0], 2) + Math.pow(p1[1] - p2[1], 2),
-    );
-  };
-
-  // نقطة على المسار (بين النقاط)
-  const getPositionAlongRoute = useCallback((progress) => {
-    const totalSegments = EMERGENCY_ROUTE.length - 1;
-    const segmentProgress = progress * totalSegments;
-    const segmentIndex = Math.min(
-      Math.floor(segmentProgress),
-      totalSegments - 1,
-    );
-    const segmentFraction = segmentProgress - segmentIndex;
-
-    const start = EMERGENCY_ROUTE[segmentIndex];
-    const end =
-      EMERGENCY_ROUTE[
-        Math.min(segmentIndex + 1, EMERGENCY_ROUTE.length - 1)
-      ];
-
-    return [
-      start[0] + (end[0] - start[0]) * segmentFraction,
-      start[1] + (end[1] - start[1]) * segmentFraction,
-    ];
-  }, []);
+  const withoutDoneRef = useRef(false);
+  const withDoneRef = useRef(false);
 
   const resetSimulation = useCallback(() => {
     setWithoutMaalim({
       progress: 0,
-      position: EMERGENCY_ROUTE[0],
-      trafficLights: TRAFFIC_LIGHTS.map((l) => ({
-        ...l,
-        status: 'red',
-        waitTime: 0,
-      })),
       currentSpeed: 0,
       realTimeMinutes: 0,
       simulationSeconds: 0,
-      redLightStops: 0,
-      totalWaitTime: 0,
-      stuckInTraffic: false,
+      jamDelaySeconds: 0,
       completed: false,
     });
 
     setWithMaalim({
       progress: 0,
-      position: EMERGENCY_ROUTE[0],
-      trafficLights: TRAFFIC_LIGHTS.map((l) => ({
-        ...l,
-        status: 'red',
-      })),
       activeSensors: [],
-      corridorSegments: [],
       currentSpeed: 0,
       realTimeMinutes: 0,
       simulationSeconds: 0,
-      signalsControlled: 0,
       completed: false,
     });
 
-    setComparisonStats(null);
     setShowResults(false);
+    setComparisonStats(null);
     lastUpdateRef.current = null;
-    withoutMaalimCompletedRef.current = false;
-    withMaalimCompletedRef.current = false;
+    withoutDoneRef.current = false;
+    withDoneRef.current = false;
   }, []);
 
   const calculateFinalStats = useCallback(() => {
-    const withoutTime = withoutMaalim.realTimeMinutes || REAL_DATA.WITHOUT_MAALIM.totalTimeMin;
-    const withTime = withMaalim.realTimeMinutes || REAL_DATA.WITH_MAALIM.totalTimeMin;
-    const timeSaved = withoutTime - withTime;
-    const percentImprovement =
-      withoutTime > 0
-        ? ((timeSaved / withoutTime) * 100).toFixed(1)
-        : 0;
-
-    setComparisonStats({
-      withoutMaalim: {
-        totalTime: withoutTime.toFixed(1),
-        avgSpeed: REAL_DATA.WITHOUT_MAALIM.avgSpeedKmh,
-        redLightStops: withoutMaalim.redLightStops,
-        totalWaitTime: (withoutMaalim.totalWaitTime / 60).toFixed(1),
-        trafficDelays: REAL_DATA.WITHOUT_MAALIM.trafficDelayMin,
-      },
-      withMaalim: {
-        totalTime: withTime.toFixed(1),
-        avgSpeed: REAL_DATA.WITH_MAALIM.avgSpeedKmh,
-        signalsControlled: withMaalim.signalsControlled,
-        corridorEfficiency: '٩٨٪',
-        zeroStops: true,
-      },
-      comparison: {
-        timeSaved: timeSaved.toFixed(1),
-        percentImprovement,
-        livesImpact:
-          timeSaved > 10
-            ? 'حرج - قد ينقذ حياة'
-            : timeSaved > 5
-            ? 'كبير - فائدة طبية مهمة'
-            : 'مهم - استجابة أسرع',
-        annualProjection: Math.round(timeSaved * 365 * 50),
-      },
-    });
+    const withoutTime = REAL_DATA.WITHOUT_MAALIM.totalTimeMin;
+    const withTime = REAL_DATA.WITH_MAALIM.totalTimeMin;
+    const saved = withoutTime - withTime;
+    const pct = withoutTime > 0 ? ((saved / withoutTime) * 100).toFixed(1) : '0';
+    setComparisonStats({ diff: { savedMin: saved.toFixed(1), pct } });
     setShowResults(true);
-  }, [withoutMaalim, withMaalim]);
+  }, []);
 
-  // حلقة المحاكاة
+  const startSimulation = (mode) => {
+    resetSimulation();
+    setSimulationMode(mode);
+    setTimeout(() => setIsRunning(true), 50);
+  };
+
   useEffect(() => {
     if (!isRunning || isPaused) {
-      if (animationRef.current) {
-        cancelAnimationFrame(animationRef.current);
-      }
+      if (animationRef.current) cancelAnimationFrame(animationRef.current);
       return;
     }
 
     const animate = () => {
       const now = Date.now();
-      if (!lastUpdateRef.current) {
-        lastUpdateRef.current = now;
-      }
-      const deltaTime = Math.min(
-        (now - lastUpdateRef.current) / 1000,
-        0.1,
-      );
+      if (!lastUpdateRef.current) lastUpdateRef.current = now;
+      const deltaTime = Math.min((now - lastUpdateRef.current) / 1000, 0.1);
       lastUpdateRef.current = now;
 
-      // بدون معالم
-      if (
-        simulationMode === 'without-maalim' ||
-        simulationMode === 'comparison'
-      ) {
+      // -------- WITHOUT MAALIM (only jams slow it down) --------
+      if (simulationMode === 'without-maalim' || simulationMode === 'comparison') {
         setWithoutMaalim((prev) => {
           if (prev.completed) {
-            withoutMaalimCompletedRef.current = true;
+            withoutDoneRef.current = true;
             return prev;
           }
 
-          const newSimulationSeconds =
-            prev.simulationSeconds + deltaTime;
-          const newRealTimeMinutes =
-            newSimulationSeconds * (SIMULATION_SPEED / 60);
+          const newSimSec = prev.simulationSeconds + deltaTime;
+          const newRealMin = newSimSec * (SIMULATION_SPEED / 60);
 
-          const currentPosition = getPositionAlongRoute(prev.progress);
-          let isWaitingAtLight = false;
-          let newRedLightStops = prev.redLightStops;
-          let newWaitTime = prev.totalWaitTime;
-
-          const newLights = prev.trafficLights.map((light) => {
-            const distance = getDistance(
-              currentPosition,
-              light.position,
-            );
-            const isAhead = light.position[1] > currentPosition[1];
-
-            const cycleTime = 30;
-            const elapsed = newSimulationSeconds;
-            const lightPhase =
-              ((elapsed + light.id * 7) % cycleTime) / cycleTime;
-            const shouldBeGreen =
-              lightPhase > 0.4 && lightPhase < 0.7;
-
-            if (distance < 0.012 && isAhead) {
-              if (!shouldBeGreen) {
-                isWaitingAtLight = true;
-                if (light.status !== 'red-waiting') {
-                  newRedLightStops++;
-                }
-                newWaitTime += deltaTime * SIMULATION_SPEED;
-                return { ...light, status: 'red-waiting' };
-              }
-              return { ...light, status: 'green' };
-            }
-
-            return {
-              ...light,
-              status: shouldBeGreen ? 'green' : 'red',
-            };
-          });
+          const inJam = jams.some((j) => prev.progress >= j.tStart && prev.progress <= j.tEnd);
+          const jamSeverity = jams
+            .filter((j) => prev.progress >= j.tStart && prev.progress <= j.tEnd)
+            .reduce((acc, j) => Math.max(acc, j.severity), 0);
 
           const targetTime = REAL_DATA.WITHOUT_MAALIM.totalTimeMin;
-          let currentSpeed;
-          let progressIncrement;
+          const speedFactor = SIMULATION_SPEED / 60;
 
-          if (isWaitingAtLight) {
-            currentSpeed = 0;
-            progressIncrement =
-              (deltaTime * 0.05) / targetTime;
-          } else {
-            currentSpeed =
-              REAL_DATA.WITHOUT_MAALIM.avgSpeedKmh +
-              (Math.random() - 0.5) * 10;
-            const speedFactor = SIMULATION_SPEED / 60;
-            progressIncrement =
-              (deltaTime * speedFactor) / targetTime;
+          let currentSpeed = REAL_DATA.WITHOUT_MAALIM.avgSpeedKmh + (Math.random() - 0.5) * 10;
+          let progressIncrement = (deltaTime * speedFactor) / targetTime;
+
+          if (inJam) {
+            const slowdown = 1 - 0.75 * jamSeverity;
+            progressIncrement *= Math.max(0.15, slowdown);
           }
 
-          const newProgress = Math.min(
-            prev.progress + progressIncrement,
-            1,
-          );
-          const newPosition = getPositionAlongRoute(newProgress);
+          const newProgress = Math.min(prev.progress + progressIncrement, 1);
+          const jamDelaySeconds = prev.jamDelaySeconds + (inJam ? deltaTime * SIMULATION_SPEED : 0);
 
           if (newProgress >= 1) {
-            withoutMaalimCompletedRef.current = true;
+            withoutDoneRef.current = true;
             return {
               ...prev,
               progress: 1,
-              position:
-                EMERGENCY_ROUTE[EMERGENCY_ROUTE.length - 1],
-              trafficLights: newLights,
               currentSpeed: 0,
-              realTimeMinutes:
-                REAL_DATA.WITHOUT_MAALIM.totalTimeMin,
-              simulationSeconds: newSimulationSeconds,
-              redLightStops: newRedLightStops,
-              totalWaitTime: newWaitTime,
+              realTimeMinutes: REAL_DATA.WITHOUT_MAALIM.totalTimeMin,
+              simulationSeconds: newSimSec,
+              jamDelaySeconds,
               completed: true,
             };
           }
@@ -527,101 +439,44 @@ export default function RiyadhEmergencyComparisonSimulation() {
           return {
             ...prev,
             progress: newProgress,
-            position: newPosition,
-            trafficLights: newLights,
             currentSpeed,
-            realTimeMinutes: newRealTimeMinutes,
-            simulationSeconds: newSimulationSeconds,
-            redLightStops: newRedLightStops,
-            totalWaitTime: newWaitTime,
+            realTimeMinutes: newRealMin,
+            simulationSeconds: newSimSec,
+            jamDelaySeconds,
           };
         });
       }
 
-      // مع معالم
-      if (
-        simulationMode === 'with-maalim' ||
-        simulationMode === 'comparison'
-      ) {
+      // -------- WITH MAALIM (fast + sensors activate) --------
+      if (simulationMode === 'with-maalim' || simulationMode === 'comparison') {
         setWithMaalim((prev) => {
           if (prev.completed) {
-            withMaalimCompletedRef.current = true;
+            withDoneRef.current = true;
             return prev;
           }
 
-          const newSimulationSeconds =
-            prev.simulationSeconds + deltaTime;
-          const newRealTimeMinutes =
-            newSimulationSeconds * (SIMULATION_SPEED / 60);
+          const newSimSec = prev.simulationSeconds + deltaTime;
+          const newRealMin = newSimSec * (SIMULATION_SPEED / 60);
 
           const targetTime = REAL_DATA.WITH_MAALIM.totalTimeMin;
-          const newProgress = Math.min(
-            newRealTimeMinutes / targetTime,
-            1,
-          );
+          const newProgress = Math.min(newRealMin / targetTime, 1);
+          const currentPos = positionAt(EMERGENCY_ROUTE, newProgress);
 
-          const currentPosition = getPositionAlongRoute(newProgress);
-          let signalsControlled = prev.signalsControlled;
+          const activeSensors = sensors
+            .filter((s) => dist(currentPos, s.position) < 0.010)
+            .map((s) => s.id);
 
-          const newLights = prev.trafficLights.map((light) => {
-            const distance = getDistance(
-              currentPosition,
-              light.position,
-            );
-            const isAhead = light.position[1] > currentPosition[1];
-
-            if (distance < 0.03 && isAhead) {
-              if (light.status !== 'green') {
-                signalsControlled++;
-              }
-              return { ...light, status: 'green' };
-            }
-            return { ...light, status: 'red' };
-          });
-
-          const activeSensors = MAALIM_SENSORS.filter(
-            (s) => getDistance(currentPosition, s.position) < 0.025,
-          ).map((s) => s.id);
-
-          const totalSegments = EMERGENCY_ROUTE.length - 1;
-          const currentSegment = Math.floor(
-            newProgress * totalSegments,
-          );
-          const corridorSegments = [];
-          for (
-            let i = 0;
-            i < Math.min(currentSegment + 3, totalSegments);
-            i++
-          ) {
-            if (EMERGENCY_ROUTE[i] && EMERGENCY_ROUTE[i + 1]) {
-              corridorSegments.push({
-                start: EMERGENCY_ROUTE[i],
-                end: EMERGENCY_ROUTE[i + 1],
-                active: i <= currentSegment,
-                ahead: i > currentSegment,
-              });
-            }
-          }
-
-          const currentSpeed =
-            REAL_DATA.WITH_MAALIM.avgSpeedKmh +
-            (Math.random() - 0.5) * 5;
-          const newPosition = getPositionAlongRoute(newProgress);
+          const currentSpeed = REAL_DATA.WITH_MAALIM.avgSpeedKmh + (Math.random() - 0.5) * 5;
 
           if (newProgress >= 1) {
-            withMaalimCompletedRef.current = true;
+            withDoneRef.current = true;
             return {
               ...prev,
               progress: 1,
-              position:
-                EMERGENCY_ROUTE[EMERGENCY_ROUTE.length - 1],
-              trafficLights: newLights,
               activeSensors,
-              corridorSegments,
               currentSpeed: 0,
               realTimeMinutes: REAL_DATA.WITH_MAALIM.totalTimeMin,
-              simulationSeconds: newSimulationSeconds,
-              signalsControlled,
+              simulationSeconds: newSimSec,
               completed: true,
             };
           }
@@ -629,38 +484,25 @@ export default function RiyadhEmergencyComparisonSimulation() {
           return {
             ...prev,
             progress: newProgress,
-            position: newPosition,
-            trafficLights: newLights,
             activeSensors,
-            corridorSegments,
             currentSpeed,
-            realTimeMinutes: newRealTimeMinutes,
-            simulationSeconds: newSimulationSeconds,
-            signalsControlled,
+            realTimeMinutes: newRealMin,
+            simulationSeconds: newSimSec,
           };
         });
       }
 
-      // إنهاء المحاكاة
+      // finish check
       if (simulationMode === 'comparison') {
-        if (
-          withoutMaalimCompletedRef.current &&
-          withMaalimCompletedRef.current
-        ) {
+        if (withoutDoneRef.current && withDoneRef.current) {
           setIsRunning(false);
           calculateFinalStats();
           return;
         }
-      } else if (
-        simulationMode === 'without-maalim' &&
-        withoutMaalimCompletedRef.current
-      ) {
+      } else if (simulationMode === 'without-maalim' && withoutDoneRef.current) {
         setIsRunning(false);
         return;
-      } else if (
-        simulationMode === 'with-maalim' &&
-        withMaalimCompletedRef.current
-      ) {
+      } else if (simulationMode === 'with-maalim' && withDoneRef.current) {
         setIsRunning(false);
         return;
       }
@@ -669,25 +511,8 @@ export default function RiyadhEmergencyComparisonSimulation() {
     };
 
     animationRef.current = requestAnimationFrame(animate);
-
-    return () => {
-      if (animationRef.current) {
-        cancelAnimationFrame(animationRef.current);
-      }
-    };
-  }, [
-    isRunning,
-    isPaused,
-    simulationMode,
-    getPositionAlongRoute,
-    calculateFinalStats,
-  ]);
-
-  const startSimulation = (mode) => {
-    resetSimulation();
-    setSimulationMode(mode);
-    setTimeout(() => setIsRunning(true), 100);
-  };
+    return () => animationRef.current && cancelAnimationFrame(animationRef.current);
+  }, [isRunning, isPaused, simulationMode, jams, sensors, calculateFinalStats]);
 
   const formatTime = (minutes) => {
     const mins = Math.floor(minutes);
@@ -695,59 +520,68 @@ export default function RiyadhEmergencyComparisonSimulation() {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // ================== الواجهة ==================
-
   return (
-    <div
-      dir="rtl"
-      style={{
-        minHeight: '100vh',
-        background:
-          'radial-gradient(circle at top, #1a2a3a 0, #05060a 55%)',
-        color: '#eee',
-        fontFamily:
-          "'IBM Plex Sans Arabic', 'Noto Sans Arabic', sans-serif",
-        padding: 24,
-      }}
-    >
-      <header
-        style={{
-          marginBottom: 24,
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 16,
-          flexWrap: 'wrap',
-        }}
-      >
+    <div dir="rtl" style={{ minHeight: '100vh', background: '#07080c', color: '#eee', padding: 20 }}>
+      <style>{`
+        .legend-box{
+          direction: rtl;
+          background: rgba(10, 12, 18, 0.90);
+          color: #fff;
+          padding: 6px 8px;
+          border-radius: 8px;
+          border: 1px solid rgba(255,255,255,0.14);
+          backdrop-filter: blur(6px);
+          min-width: 140px;
+          max-width: 180px;
+          font-size: 11px;
+          line-height: 1.25;
+          box-shadow: 0 6px 18px rgba(0,0,0,0.30);
+          z-index: 9999;
+          font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans Arabic", "IBM Plex Sans Arabic", Arial;
+        }
+        .legend-title { font-weight: 800; margin-bottom: 4px; font-size: 11px; }
+        .legend-row { display:flex; align-items:center; gap:6px; margin:3px 0; opacity: 0.95; }
+        .legend-line { width:14px; height:3px; display:inline-block; border-radius:2px; }
+        .legend-dot { width:8px; height:8px; display:inline-block; border-radius:50%; border:2px solid; }
+
+        .ambulance-divicon { background: transparent !important; border: none !important; }
+        .ambulance-badge{
+          width: 32px;
+          height: 32px;
+          border-radius: 999px;
+          background: rgba(0,0,0,0.75);
+          border: 2px solid;
+          display:flex;
+          align-items:center;
+          justify-content:center;
+        }
+        .ambulance-emoji{ font-size: 18px; line-height: 1; }
+      `}</style>
+
+      <header style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 24 }}>
-            الممر الذكي للطوارئ – محاكاة الرياض
-          </h1>
-          <p style={{ margin: '4px 0', fontSize: 13, color: '#aaa' }}>
-            مقارنة زمن الاستجابة مع وبدون نظام معالم (مبني على بيانات
-            الهلال الأحمر السعودي تقريبية).
-          </p>
+          <h2 style={{ margin: 0 }}>معالم </h2>
+          <div style={{ fontSize: 12, color: '#aaa', marginTop: 4 }}>
+              
+          </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
-          {simulationMode && (
+        {simulationMode && (
+          <div style={{ display: 'flex', gap: 8 }}>
             <button
-              onClick={() => setIsPaused(!isPaused)}
+              onClick={() => setIsPaused((p) => !p)}
               style={{
-                padding: '8px 16px',
-                borderRadius: 8,
-                border: '1px solid #555',
-                background: isPaused ? '#0a3' : '#222',
+                padding: '8px 14px',
+                borderRadius: 10,
+                border: '1px solid #333',
+                background: isPaused ? '#0b3' : '#12141b',
                 color: '#fff',
-                fontSize: 13,
                 cursor: 'pointer',
               }}
             >
-              {isPaused ? '▶ استئناف' : '⏸ إيقاف مؤقت'}
+              {isPaused ? '▶ استئناف' : '⏸ إيقاف'}
             </button>
-          )}
-          {simulationMode && (
+
             <button
               onClick={() => {
                 setIsRunning(false);
@@ -756,305 +590,118 @@ export default function RiyadhEmergencyComparisonSimulation() {
                 setSimulationMode(null);
               }}
               style={{
-                padding: '8px 16px',
-                borderRadius: 8,
-                border: '1px solid #a33',
-                background: '#311',
-                color: '#f88',
-                fontSize: 13,
+                padding: '8px 14px',
+                borderRadius: 10,
+                border: '1px solid #552',
+                background: '#221',
+                color: '#ffcc88',
                 cursor: 'pointer',
               }}
             >
               ✕ إلغاء
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </header>
 
       {!simulationMode && (
-        <div style={{ maxWidth: 900, margin: '0 auto' }}>
-          <div
+        <div style={{ marginTop: 18, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            onClick={() => startSimulation('without-maalim')}
             style={{
-              display: 'flex',
-              gap: 16,
-              marginBottom: 20,
-              flexWrap: 'wrap',
-            }}
-          >
-            <button
-              onClick={() => startSimulation('without-maalim')}
-              style={{
-                flex: 1,
-                minWidth: 180,
-                padding: 16,
-                borderRadius: 12,
-                border: '1px solid #f44',
-                background: '#2b1010',
-                color: '#f88',
-                cursor: 'pointer',
-              }}
-            >
-              🚦 محاكاة بدون معالم
-              <div style={{ fontSize: 12, color: '#ccc', marginTop: 4 }}>
-                زمن وصول متوقع ~ ٢٧ دقيقة
-              </div>
-            </button>
-            <button
-              onClick={() => startSimulation('with-maalim')}
-              style={{
-                flex: 1,
-                minWidth: 180,
-                padding: 16,
-                borderRadius: 12,
-                border: '1px solid #0f8',
-                background: '#062016',
-                color: '#9f9',
-                cursor: 'pointer',
-              }}
-            >
-              📡 محاكاة مع معالم
-              <div style={{ fontSize: 12, color: '#ccc', marginTop: 4 }}>
-                زمن وصول مستهدف ~ ١٥ دقيقة
-              </div>
-            </button>
-            <button
-              onClick={() => startSimulation('comparison')}
-              style={{
-                flex: 1,
-                minWidth: 180,
-                padding: 16,
-                borderRadius: 12,
-                border: '1px solid #0cf',
-                background: '#05202a',
-                color: '#8fe8ff',
-                cursor: 'pointer',
-              }}
-            >
-              ⚡ مقارنة جنباً إلى جنب
-              <div style={{ fontSize: 12, color: '#ccc', marginTop: 4 }}>
-                عرض المسارين في نفس الوقت + إحصائيات
-              </div>
-            </button>
-          </div>
-
-          <div
-            style={{
-              fontSize: 13,
-              color: '#aaa',
-              background: '#111',
+              padding: '12px 16px',
               borderRadius: 12,
-              padding: 12,
-              border: '1px solid #333',
+              border: '1px solid #f44',
+              background: '#241014',
+              color: '#ff99aa',
+              cursor: 'pointer',
+              minWidth: 220,
             }}
           >
-            <strong>ملاحظة:</strong> يمكنك تعديل نقاط المسار في{' '}
-            <code>EMERGENCY_ROUTE</code> لتطابق مسار فعلي من طريق الملك
-            فهد إلى مستشفى الملك فيصل. Leaflet سيعرضها بدقة على الخريطة،
-            بدون الحاجة لأي تحويل يدوي للإحداثيات.
-          </div>
+            🚦 بدون معالم
+          </button>
+
+          <button
+            onClick={() => startSimulation('with-maalim')}
+            style={{
+              padding: '12px 16px',
+              borderRadius: 12,
+              border: '1px solid #0f8',
+              background: '#0b1e15',
+              color: '#b2ffdd',
+              cursor: 'pointer',
+              minWidth: 220,
+            }}
+          >
+            📡 مع معالم
+          </button>
+
+          <button
+            onClick={() => startSimulation('comparison')}
+            style={{
+              padding: '12px 16px',
+              borderRadius: 12,
+              border: '1px solid #08f',
+              background: '#0b1626',
+              color: '#bfe1ff',
+              cursor: 'pointer',
+              minWidth: 220,
+            }}
+          >
+            ⚡ مقارنة
+          </button>
         </div>
       )}
 
-      {/* وضع المقارنة */}
       {simulationMode === 'comparison' && (
-        <div style={{ marginTop: 16 }}>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 16,
-              marginBottom: 16,
-            }}
-          >
-            <div
-              style={{
-                background: '#1b1010',
-                borderRadius: 12,
-                padding: 12,
-                border: '1px solid #f44',
-              }}
-            >
-              <h3 style={{ marginTop: 0, fontSize: 15, color: '#f88' }}>
-                🚦 بدون معالم
-              </h3>
-              <div style={{ height: 300 }}>
-                <MiniMapLeaflet
-                  data={withoutMaalim}
-                  isMaalim={false}
-                />
-              </div>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  marginTop: 8,
-                  fontSize: 12,
-                  color: '#ddd',
-                }}
-              >
-                <span>
-                  الوقت: {formatTime(withoutMaalim.realTimeMinutes)}
-                </span>
-                <span>
-                  السرعة: {withoutMaalim.currentSpeed.toFixed(0)} كم/س
-                </span>
-                <span>التوقفات: {withoutMaalim.redLightStops}</span>
-              </div>
+        <div style={{ marginTop: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div style={{ border: '1px solid #442', borderRadius: 14, padding: 10, background: '#0d0f16' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#aaa' }}>
+              <span style={{ color: '#ff99aa' }}>🚦 بدون معالم</span>
+              <span>الوقت: {formatTime(withoutMaalim.realTimeMinutes)}</span>
             </div>
+            <div style={{ height: 360, marginTop: 8 }}>
+              <MiniMapLeaflet data={withoutMaalim} isMaalim={false} sensors={sensors} jams={jams} />
+            </div>
+          </div>
 
-            <div
-              style={{
-                background: '#071b12',
-                borderRadius: 12,
-                padding: 12,
-                border: '1px solid #0f8',
-              }}
-            >
-              <h3 style={{ marginTop: 0, fontSize: 15, color: '#9f9' }}>
-                📡 مع معالم
-              </h3>
-              <div style={{ height: 300 }}>
-                <MiniMapLeaflet data={withMaalim} isMaalim={true} />
-              </div>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  marginTop: 8,
-                  fontSize: 12,
-                  color: '#ddd',
-                }}
-              >
-                <span>
-                  الوقت: {formatTime(withMaalim.realTimeMinutes)}
-                </span>
-                <span>
-                  السرعة: {withMaalim.currentSpeed.toFixed(0)} كم/س
-                </span>
-                <span>
-                  إشارات محكومة: {withMaalim.signalsControlled}
-                </span>
-              </div>
+          <div style={{ border: '1px solid #244', borderRadius: 14, padding: 10, background: '#0d0f16' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#aaa' }}>
+              <span style={{ color: '#b2ffdd' }}>📡 مع معالم</span>
+              <span>الوقت: {formatTime(withMaalim.realTimeMinutes)}</span>
+            </div>
+            <div style={{ height: 360, marginTop: 8 }}>
+              <MiniMapLeaflet data={withMaalim} isMaalim={true} sensors={sensors} jams={jams} />
             </div>
           </div>
 
           {showResults && comparisonStats && (
-            <div
-              style={{
-                marginTop: 16,
-                padding: 16,
-                borderRadius: 12,
-                background: '#111',
-                border: '1px solid #0f8',
-                color: '#eee',
-                fontSize: 13,
-              }}
-            >
-              <h3 style={{ marginTop: 0, fontSize: 16 }}>
-                📊 ملخص الأثر
-              </h3>
-              <p style={{ margin: 0 }}>
-                توفير زمني مقداره{' '}
-                <strong>
-                  {comparisonStats.comparison.timeSaved} دقيقة
-                </strong>{' '}
-                لكل بلاغ طارئ (تحسين{' '}
-                {comparisonStats.comparison.percentImprovement}% تقريباً).
-              </p>
-              <p style={{ margin: '4px 0' }}>
-                تصنيف الأثر الطبي:{' '}
-                <strong>
-                  {comparisonStats.comparison.livesImpact}
-                </strong>
-              </p>
+            <div style={{ gridColumn: '1 / -1', marginTop: 6, background: '#0b1014', border: '1px solid #0f8', borderRadius: 14, padding: 12 }}>
+              <div style={{ fontSize: 14 }}>
+                📊 وفر زمنياً: <b>{comparisonStats.diff.savedMin}</b> دقيقة ({comparisonStats.diff.pct}%)
+              </div>
             </div>
           )}
         </div>
       )}
 
-      {/* وضع منفرد */}
-      {(simulationMode === 'without-maalim' ||
-        simulationMode === 'with-maalim') && (
-        <div style={{ marginTop: 16 }}>
-          <div
-            style={{
-              maxWidth: 900,
-              margin: '0 auto',
-              background: '#111',
-              borderRadius: 12,
-              border: '1px solid #333',
-              padding: 12,
-            }}
-          >
-            <div style={{ height: 360, marginBottom: 8 }}>
-              <MiniMapLeaflet
-                data={
-                  simulationMode === 'with-maalim'
-                    ? withMaalim
-                    : withoutMaalim
-                }
-                isMaalim={simulationMode === 'with-maalim'}
-              />
-            </div>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                fontSize: 12,
-                color: '#ddd',
-              }}
-            >
-              <span>
-                الوقت:{' '}
-                {formatTime(
-                  simulationMode === 'with-maalim'
-                    ? withMaalim.realTimeMinutes
-                    : withoutMaalim.realTimeMinutes,
-                )}
-              </span>
-              <span>
-                السرعة:{' '}
-                {(
-                  simulationMode === 'with-maalim'
-                    ? withMaalim.currentSpeed
-                    : withoutMaalim.currentSpeed
-                ).toFixed(0)}{' '}
-                كم/س
-              </span>
-              <span>
-                التقدم:{' '}
-                {Math.round(
-                  (simulationMode === 'with-maalim'
-                    ? withMaalim.progress
-                    : withoutMaalim.progress) * 100,
-                )}
-                %
-              </span>
-            </div>
+      {(simulationMode === 'without-maalim' || simulationMode === 'with-maalim') && (
+        <div style={{ marginTop: 16, border: '1px solid #222', borderRadius: 14, padding: 10, background: '#0d0f16' }}>
+          <div style={{ fontSize: 12, color: '#aaa', display: 'flex', justifyContent: 'space-between' }}>
+            <span>{simulationMode === 'without-maalim' ? '🚦 بدون معالم' : '📡 مع معالم'}</span>
+            <span>
+              الوقت: {formatTime(simulationMode === 'without-maalim' ? withoutMaalim.realTimeMinutes : withMaalim.realTimeMinutes)}
+            </span>
           </div>
-        </div>
-      )}
 
-      {/* زر إعادة التشغيل بعد انتهاء المقارنة */}
-      {simulationMode && !isRunning && (
-        <div style={{ marginTop: 24, textAlign: 'center' }}>
-          <button
-            onClick={() => {
-              resetSimulation();
-              setSimulationMode(null);
-            }}
-            style={{
-              padding: '10px 24px',
-              borderRadius: 10,
-              border: '1px solid #555',
-              background: '#222',
-              color: '#eee',
-              fontSize: 13,
-              cursor: 'pointer',
-            }}
-          >
-            🔄 تشغيل محاكاة جديدة
-          </button>
+          <div style={{ height: 460, marginTop: 8 }}>
+            <MiniMapLeaflet
+              data={simulationMode === 'without-maalim' ? withoutMaalim : withMaalim}
+              isMaalim={simulationMode === 'with-maalim'}
+              sensors={sensors}
+              jams={jams}
+            />
+          </div>
         </div>
       )}
     </div>
